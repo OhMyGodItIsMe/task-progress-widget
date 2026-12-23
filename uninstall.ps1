@@ -14,9 +14,18 @@ $ours = @("~/.claude/mods/task-progress-bar", $dest)
 Write-Host ""
 Write-Host "Removing the Claude progress widget..."
 
+$exePath = Join-Path $dest "widget\TaskProgressWidget.exe"
+$pyPath = Join-Path $dest "widget\progress_widget.py"
 Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe' OR Name='TaskProgressWidget.exe'" |
-    Where-Object { $_.CommandLine -like '*progress_widget*' -or $_.Name -eq 'TaskProgressWidget.exe' } |
+    Where-Object { $_.ExecutablePath -eq $exePath -or ($_.CommandLine -and $_.CommandLine.Contains($pyPath)) } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
+function Test-OurHook($h) {
+    foreach ($a in @($h.args)) {
+        if ("$a" -replace '/', '\' -like '*\task-progress-bar\cli\progress-hook.ps1') { return $true }
+    }
+    return $false
+}
 
 if (-not $NoShortcuts) {
     foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath("Desktop")) "Claude Progress.lnk"),
@@ -26,7 +35,8 @@ if (-not $NoShortcuts) {
 }
 
 if (Test-Path $settings) {
-    $cfg = [IO.File]::ReadAllText($settings) | ConvertFrom-Json
+    $raw = [IO.File]::ReadAllText($settings)
+    $cfg = $raw | ConvertFrom-Json
     $changed = $false
     $p = $null
     if ($cfg -and $cfg.env) { $p = $cfg.env.PSObject.Properties["CLAUDE_CODE_PLUGIN_DIRS"] }
@@ -34,17 +44,17 @@ if (Test-Path $settings) {
         $cfg.env.PSObject.Properties.Remove("CLAUDE_CODE_PLUGIN_DIRS")
         $changed = $true
     }
-    # Our terminal hooks (any entry that runs progress-hook.ps1); others stay.
+    # Our terminal hook entries only; other hooks, even in the same group, stay.
     if ($cfg -and $cfg.hooks) {
         foreach ($ev in @($cfg.hooks.PSObject.Properties.Name)) {
-            $before = @($cfg.hooks.$ev)
-            $keep = @($before | Where-Object {
-                -not (@($_.hooks) | Where-Object { (@($_.args) -join " ") -like "*progress-hook.ps1*" })
-            })
-            if ($keep.Count -ne $before.Count) {
+            $keep = @()
+            foreach ($g in @($cfg.hooks.$ev)) {
+                $others = @(@($g.hooks) | Where-Object { -not (Test-OurHook $_) })
+                if ($others.Count -eq @($g.hooks).Count) { $keep += $g; continue }
                 $changed = $true
-                if ($keep.Count) { $cfg.hooks.$ev = $keep } else { $cfg.hooks.PSObject.Properties.Remove($ev) }
+                if ($others.Count) { $g.hooks = $others; $keep += $g }
             }
+            if ($keep.Count) { $cfg.hooks.$ev = $keep } else { $cfg.hooks.PSObject.Properties.Remove($ev) }
         }
         if (-not @($cfg.hooks.PSObject.Properties).Count) { $cfg.PSObject.Properties.Remove("hooks") }
     }
@@ -52,16 +62,29 @@ if (Test-Path $settings) {
         $cfg.PSObject.Properties.Remove("env")
     }
     if ($changed) {
-        Copy-Item $settings "$settings.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        # Write safely: a temporary file, read back, then swapped in with a
+        # backup, and only if Claude didn't change the settings meanwhile.
         $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [IO.File]::WriteAllText($settings, ($cfg | ConvertTo-Json -Depth 50), $utf8)
+        $tmp = "$settings.tmp-progress"
+        [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 50), $utf8)
+        try { $null = [IO.File]::ReadAllText($tmp) | ConvertFrom-Json } catch {
+            Remove-Item $tmp -Force; throw "Couldn't write Claude's settings correctly; they were not changed."
+        }
+        if (-not [string]::Equals([IO.File]::ReadAllText($settings), $raw, [StringComparison]::Ordinal)) {
+            Remove-Item $tmp -Force; throw "Claude changed its settings meanwhile; run the uninstaller again."
+        }
+        [IO.File]::Replace($tmp, $settings, "$settings.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')")
     }
 }
 
-foreach ($path in @($dest, (Join-Path $ClaudeHome "task-progress"),
+$remove = @($dest, "$dest.new", (Join-Path $ClaudeHome "task-progress"),
                     (Join-Path $ClaudeHome "task-progress-widget.json"),
-                    (Join-Path $ClaudeHome "task-progress-widget.log"))) {
-    if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+                    (Join-Path $ClaudeHome "task-progress-widget.log"),
+                    (Join-Path $ClaudeHome "task-progress-widget-update.json"),
+                    (Join-Path $ClaudeHome "task-progress-widget-update.log"))
+$remove += @(Get-ChildItem (Split-Path $dest) -Directory -Filter "task-progress-bar.old*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+foreach ($path in $remove) {
+    if ($path -and (Test-Path $path)) { Remove-Item $path -Recurse -Force }
 }
 
 Write-Host "Done. Restart Claude to finish."

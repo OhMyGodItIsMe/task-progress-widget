@@ -107,7 +107,13 @@ async function recordStepMs($: any, durMs: number): Promise<void> {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function persist($: any): Promise<void> {
-  const p = await read($, progress)
+  let p: Progress
+  try {
+    p = await read($, progress)
+  } catch (err) {
+    await noteError($, 'persist', err)
+    return
+  }
   let ts = 0
   try {
     ts = await $.clock.now()
@@ -128,15 +134,29 @@ async function persist($: any): Promise<void> {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+// Every write of the widget file goes through this chain, one at a time,
+// each reading the newest state when its turn comes. Without it a slow
+// heartbeat that read "running" could land after the turn's final write and
+// leave the session looking busy.
+let chain: Promise<void> = Promise.resolve()
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function save($: any): Promise<void> {
+  chain = chain.then(() => persist($)).catch(() => undefined)
+  return chain
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function setWaiting($: any, waiting: Waiting): Promise<void> {
   const prev = await read($, progress)
   if (prev.waiting === waiting) return
   await update($, progress, p => ({ ...p, waiting }))
-  await persist($)
+  await save($)
 }
 
 export const register: Register = on => {
   let ticker: { cancel: () => void } | null = null
+  let beatQueued = false
   // Step names from the last full plan, so `advance` / `start` can show the
   // name of the step now running.
   let stepNames: string[] = []
@@ -153,7 +173,7 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     await update($, progress, (p): Progress => ({ ...p, running: false, waiting: '' }))
-    await persist($)
+    await save($)
     return next(e)
   })
 
@@ -164,7 +184,7 @@ export const register: Register = on => {
   // the hook script instead (cli/progress-hook.ps1, Notification event): the
   // mod can't tell a prompt shown to the person from one auto mode settles.
   on('tool.call', async ($, e, next) => {
-    await persist($)
+    await save($)
     const tool = String((e as { tool?: unknown }).tool ?? '')
     if (PERSON_TOOLS.has(tool)) await setWaiting($, 'question')
     if (tool === WRAP_UP_TOOL) {
@@ -200,13 +220,17 @@ export const register: Register = on => {
         isShort && prev.prompt ? prev.prompt : typed.slice(0, PROMPT_CHARS),
       waiting: '',
     }))
-    await persist($)
+    await save($)
 
     // Heartbeat the file about once a second while the turn runs, so the widget
     // does not falsely show "finished" during a long quiet step.
     stopTicker()
     ticker = $.clock.every(1000, () => {
-      void persist($)
+      if (beatQueued) return // the last beat hasn't been written yet
+      beatQueued = true
+      void save($).finally(() => {
+        beatQueued = false
+      })
     })
 
     return next(e)
@@ -269,7 +293,7 @@ export const register: Register = on => {
       prompt: prev.prompt,
       waiting: prev.waiting,
     }))
-    await persist($)
+    await save($)
 
     return next(e)
   })
@@ -277,13 +301,13 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     // A subagent's turn ending is not the session's.
     if ((e as { agentId?: unknown }).agentId !== undefined) return next(e)
+    stopTicker() // no heartbeat may follow the final write
     await update($, progress, (prev): Progress => ({
       ...prev,
       running: false,
       waiting: endsOnQuestion ? 'answer' : '',
     }))
-    await persist($)
-    stopTicker()
+    await save($)
     return next(e)
   })
 }
