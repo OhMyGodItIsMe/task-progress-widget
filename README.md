@@ -32,6 +32,7 @@ Windows may warn that the .exe is from an unknown publisher, because it isn't co
 - Drag it anywhere to move it. It reopens where you left it.
 - Drag the bottom-right corner, or hold Ctrl and scroll over it, to resize it.
 - Right-click it for settings: its own sound when a session finishes (a soft chime) or needs you (a rising "ding-DING"), the theme (match Windows, dark, or light), and resetting its size and position.
+- **Updates come to you.** When a new version is out, an **Update** button appears in the widget's header. Click **Update now** and it installs itself and reopens, then shows what changed. Every version's notes are in [CHANGELOG.md](CHANGELOG.md) and under **What's new** in the right-click menu. (This starts with v0.3.0. If you have an older version, download v0.3.0 once by hand.)
 - If Claude isn't using a task list for a job (quick questions, for example), the line shows a block sliding back and forth instead of a filling bar. In a terminal, Claude often skips the task list for small jobs, so expect the sliding block more often there.
 
 When Claude controls your computer, the app minimizes other windows, this one included. The widget comes straight back, and for about a minute it ignores clicks and stays out of screen captures so it can't get in Claude's way. After that it behaves normally again.

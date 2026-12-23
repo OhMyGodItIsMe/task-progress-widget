@@ -62,6 +62,9 @@ if (Test-Path $dest) {
 }
 New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
 Copy-Item $src $dest -Recurse
+# The widget shows these notes after an update ("What's new").
+$changelog = Join-Path $here "CHANGELOG.md"
+if (Test-Path $changelog) { Copy-Item $changelog (Join-Path $dest "widget") }
 New-Item -ItemType Directory -Force (Join-Path $ClaudeHome "task-progress") | Out-Null
 Say "[ok] Files copied to $dest"
 

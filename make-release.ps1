@@ -26,11 +26,12 @@ Write-Host "Building TaskProgressWidget.exe (v$version)..."
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name TaskProgressWidget `
     --distpath (Join-Path $build "exe") --workpath (Join-Path $build "work") --specpath $build `
     --add-data "$(Join-Path $root 'task-progress-bar\widget\sounds');sounds" `
+    --add-data "$(Join-Path $root 'CHANGELOG.md');." `
     (Join-Path $root "task-progress-bar\widget\progress_widget.py") | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 
 New-Item -ItemType Directory -Force $stage | Out-Null
-foreach ($f in @("install.bat", "install.ps1", "uninstall.bat", "uninstall.ps1", "README.md", "LICENSE")) {
+foreach ($f in @("install.bat", "install.ps1", "uninstall.bat", "uninstall.ps1", "README.md", "LICENSE", "CHANGELOG.md")) {
     Copy-Item (Join-Path $root $f) $stage
 }
 Copy-Item (Join-Path $root "task-progress-bar") $stage -Recurse
@@ -40,4 +41,15 @@ Copy-Item (Join-Path $build "exe\TaskProgressWidget.exe") (Join-Path $stage "tas
 New-Item -ItemType Directory -Force $dist | Out-Null
 $zip = Join-Path $dist "task-progress-widget-v$version.zip"
 Compress-Archive -Path $stage -DestinationPath $zip
-Write-Host "Done: $zip"
+
+# Release notes: this version's CHANGELOG.md section. The widget shows the
+# release text in its update notice, so keep it short and plain.
+$notes = @(); $keep = $false
+foreach ($line in Get-Content (Join-Path $root "CHANGELOG.md") -Encoding UTF8) {
+    if ($line -match '^## ') { $keep = $line -match "^## v$([regex]::Escape($version))\b" }
+    elseif ($keep) { $notes += $line }
+}
+$body = "Download ``task-progress-widget-v$version.zip`` below, unzip it, double-click ``install.bat``, then fully quit and reopen Claude. If you already have v0.3.0 or later, the widget offers this update by itself.`n`n" +
+        ($notes -join "`n").TrimEnd() + "`n`nNot affiliated with Anthropic."
+[IO.File]::WriteAllText((Join-Path $dist "release-notes.md"), $body, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Done: $zip (notes: dist\release-notes.md)"

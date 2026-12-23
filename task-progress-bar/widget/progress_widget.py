@@ -9,12 +9,19 @@ settings. Frameless, draggable, resizable, one copy at a time.
 """
 
 import glob
+import hashlib
 import json
 import math
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import tkinter as tk
+import urllib.request
+import zipfile
 
 CLAUDE_HOME = os.path.join(os.path.expanduser("~"), ".claude")
 STATE_DIR = os.path.join(CLAUDE_HOME, "task-progress")
@@ -42,9 +49,14 @@ THEMES = {
 KEY = "#010203"  # made transparent: gives the card rounded corners
 
 TITLE = "Claude progress"
-VERSION = "0.2.2"  # keep in step with .claude-plugin/plugin.json
+VERSION = "0.3.0"  # keep in step with .claude-plugin/plugin.json
 AUTHOR = "OhMyGodItIsMe"
 PROJECT_URL = "https://github.com/OhMyGodItIsMe/task-progress-widget"
+RELEASES_API = ("https://api.github.com/repos/OhMyGodItIsMe/"
+                "task-progress-widget/releases/latest")
+UPDATE_FIRST_CHECK_S = 20      # after the widget opens
+UPDATE_CHECK_S = 6 * 3600      # then this often
+LOAD_EVERY_S = 0.25            # how often session files are looked at
 W = 320
 PAD = 16
 RADIUS = 14
@@ -70,7 +82,7 @@ SESSION_LINK = "claude://claude.ai/epitaxy/{}"
 TITLE_REFRESH_S = 10
 SETTINGS_FILE = os.path.join(CLAUDE_HOME, "task-progress-widget.json")
 DEFAULTS = {"scale": 1.0, "x": None, "y": None, "sound": True,
-            "theme": "auto"}
+            "theme": "auto", "last_version": None, "skip_version": ""}
 
 WAITING_TEXT = {
     "permission": "Waiting for your permission",
@@ -207,88 +219,151 @@ def already_running() -> bool:
     return True
 
 
-_sessions = {"at": 0.0, "map": {}}
-
-
-def app_sessions() -> dict:
+class TitleIndex:
     """Session id -> (title, app session id), from the Claude app's files.
 
     The app keeps one JSON file per session (local_*.json) with its title,
     its own id (for the claude:// link) and the id the mod writes under
     (cliSessionId). This is the app's private format, so anything missing
     just means falling back to the request text and no link.
-    Re-read at most every TITLE_REFRESH_S seconds.
+
+    People with many sessions have hundreds of these files, some large, so
+    they are read on a background thread (the window never waits for it)
+    and a file is parsed again only when it changed.
     """
-    now = time.time()
-    if now - _sessions["at"] < TITLE_REFRESH_S:
-        return _sessions["map"]
-    _sessions["at"] = now
-    found = {}
-    walks = (w for top in glob.glob(APP_SESSIONS_GLOB) for w in os.walk(top))
-    for dirpath, _dirs, files in walks:
-        for name in files:
-            if not (name.startswith("local_") and name.endswith(".json")):
-                continue
+
+    def __init__(self) -> None:
+        self.map = {}    # read by the window; replaced whole, never edited
+        self._cache = {}  # path -> ((mtime, size), [(sid, (title, id))])
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="titles", daemon=True).start()
+
+    def _loop(self) -> None:
+        logged = False
+        while True:
             try:
-                with open(os.path.join(dirpath, name), "r",
-                          encoding="utf-8") as f:
-                    d = json.load(f)
-            except (OSError, ValueError):
-                continue
-            title = str(d.get("title") or "").strip()
-            app_id = str(d.get("sessionId") or name[:-5])
-            for key in ("cliSessionId", "lastAssistantCliSessionId"):
-                sid = d.get(key)
-                if sid:
-                    found[str(sid)] = (title, app_id)
-    _sessions["map"] = found
-    return found
+                self.scan()
+            except Exception as ex:  # keep going; titles are a nicety
+                if not logged:
+                    logged = True
+                    log_error("titles", ex)
+            time.sleep(TITLE_REFRESH_S)
+
+    @staticmethod
+    def _parse(path: str, name: str) -> list:
+        with open(path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return []
+        title = str(d.get("title") or "").strip()
+        app_id = str(d.get("sessionId") or name[:-5])
+        return [(str(d[k]), (title, app_id))
+                for k in ("cliSessionId", "lastAssistantCliSessionId")
+                if d.get(k)]
+
+    def scan(self) -> None:
+        found, live, cache = {}, set(), self._cache
+        for top in glob.glob(APP_SESSIONS_GLOB):
+            for dirpath, _dirs, files in os.walk(top):
+                for name in files:
+                    if not (name.startswith("local_") and name.endswith(".json")):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    live.add(path)
+                    key = (st.st_mtime_ns, st.st_size)
+                    hit = cache.get(path)
+                    if hit is None or hit[0] != key:
+                        try:
+                            hit = (key, self._parse(path, name))
+                        except (OSError, ValueError):
+                            continue  # mid-write; next scan gets it
+                        cache[path] = hit
+                    for sid, val in hit[1]:
+                        found[sid] = val
+        for path in [p for p in cache if p not in live]:
+            del cache[path]
+        self.map = found
+
+
+titles = TitleIndex()
+_files = {}  # state file name -> ((mtime, size), parsed JSON)
+
+
+def _cached_json(entry: "os.DirEntry", st: "os.stat_result"):
+    """A state file's JSON, parsed again only when the file changed."""
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _files.get(entry.name)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    with open(entry.path, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        d = {}
+    _files[entry.name] = (key, d)
+    return d
 
 
 def load_sessions(now_ms: float) -> list:
+    """Every session to show, working ones first in file-name order."""
     rows = []
     try:
-        names = os.listdir(STATE_DIR)
+        entries = list(os.scandir(STATE_DIR))
     except OSError:
         return rows
     desktop_fresh = set()
     parsed = []
     flags = {}  # desktop session id -> waiting reason, from <sid>.waiting.json
-    for name in names:
+    seen = set()
+    for entry in entries:
+        name = entry.name
         if not name.endswith(".json"):
             continue
-        path = os.path.join(STATE_DIR, name)
+        try:
+            st = entry.stat()  # free on Windows: comes with the listing
+        except OSError:
+            continue
+        file_age = now_ms - st.st_mtime_ns / 1e6
+        if file_age > CLEANUP_MS:
+            try:
+                os.remove(entry.path)
+            except OSError:
+                pass
+            continue
+        if file_age > SHOW_WAITING_MS + 60000:
+            continue  # nothing this old is ever shown: don't even open it
+        seen.add(name)
+        try:
+            d = _cached_json(entry, st)
+        except (OSError, ValueError):
+            continue  # missing, or caught mid-write; next tick will get it
         if name.endswith(".waiting.json"):
             # Written by the hook while a permission prompt is on screen.
             try:
-                with open(path, "r", encoding="utf-8") as f:
-                    flag = json.load(f)
-                if now_ms - int(flag.get("ts", 0) or 0) < SHOW_WAITING_MS:
-                    flags[name[:-len(".waiting.json")]] = str(flag.get("waiting") or "permission")
+                if now_ms - int(d.get("ts", 0) or 0) < SHOW_WAITING_MS:
+                    flags[name[:-len(".waiting.json")]] = str(d.get("waiting") or "permission")
                 else:
-                    os.remove(path)
-            except (OSError, ValueError, AttributeError):
+                    os.remove(entry.path)
+            except (OSError, ValueError, TypeError):
                 pass
             continue
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                d = json.load(f)
-        except (OSError, ValueError):
-            continue  # missing, or caught mid-write; next tick will get it
-        age = now_ms - int(d.get("ts", 0) or 0)
-        if age > CLEANUP_MS:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            age = now_ms - int(d.get("ts", 0) or 0)
+        except (ValueError, TypeError):
             continue
         cli = name.startswith("cli-")
         sid = name[4:-5] if cli else name[:-5]
         if not cli and age < CLI_FRESH_MS:
             desktop_fresh.add(sid)
         parsed.append((name, sid, cli, age, d))
+    for gone in [n for n in _files if n not in seen]:
+        del _files[gone]
 
-    known = app_sessions()
+    known = titles.map
     for name, sid, cli, age, d in parsed:
         if cli and sid in desktop_fresh:
             continue  # the desktop mod already reports this session
@@ -322,7 +397,159 @@ def load_sessions(now_ms: float) -> list:
             "id": name,
         })
     rows.sort(key=lambda r: r["id"])
-    return rows[:MAX_ROWS]
+    return rows
+
+
+# ---------------------------------------------------------------- updates
+
+def version_tuple(text: str) -> tuple:
+    """'v0.10.2' -> (0, 10, 2); anything unreadable sorts lowest."""
+    return tuple(int(n) for n in re.findall(r"\d+", str(text or ""))[:3])
+
+
+def bundled_file(name: str) -> str:
+    """A file shipped with the widget: inside the .exe, next to it, or in
+    the repository root when run from a checkout. '' if missing."""
+    here = os.path.dirname(os.path.abspath(
+        sys.executable if getattr(sys, "frozen", False) else __file__))
+    for base in (getattr(sys, "_MEIPASS", ""), here,
+                 os.path.join(here, os.pardir, os.pardir)):
+        path = os.path.join(base, name)
+        if base and os.path.isfile(path):
+            return path
+    return ""
+
+
+def changelog_since(old: str, new: str = VERSION) -> str:
+    """The CHANGELOG.md sections for versions after `old`, up to `new`."""
+    path = bundled_file("CHANGELOG.md")
+    if not path:
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    keep, out = False, []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            v = version_tuple(line)
+            keep = bool(v) and version_tuple(old) < v <= version_tuple(new)
+        if keep:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+class Updater:
+    """Asks GitHub for the latest release now and then, on a background
+    thread; downloads and runs its installer when the person says so.
+
+    The window only reads `latest` and `phase`; this class never touches Tk.
+    """
+
+    def __init__(self) -> None:
+        self.latest = None  # {"version", "notes", "zip", "digest", "page"}
+        self.phase = ""     # "", "downloading", "installing", "failed"
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="updates", daemon=True).start()
+
+    def _loop(self) -> None:
+        time.sleep(UPDATE_FIRST_CHECK_S)
+        while True:
+            try:
+                self.check()
+            except Exception:  # offline, GitHub blocked, rate limit: try later
+                pass
+            time.sleep(UPDATE_CHECK_S)
+
+    def check(self) -> None:
+        req = urllib.request.Request(RELEASES_API, headers={
+            "User-Agent": f"task-progress-widget/{VERSION}",
+            "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.load(r)
+        tag = str(d.get("tag_name") or "")
+        if version_tuple(tag) <= version_tuple(VERSION):
+            return
+        asset = next((a for a in d.get("assets") or []
+                      if str(a.get("name", "")).startswith("task-progress-widget-")
+                      and str(a.get("name", "")).endswith(".zip")), None)
+        self.latest = {
+            "version": tag.lstrip("v"),
+            "notes": str(d.get("body") or "").strip(),
+            "zip": str(asset.get("browser_download_url") or "") if asset else "",
+            "digest": str(asset.get("digest") or "") if asset else "",
+            "page": str(d.get("html_url") or PROJECT_URL + "/releases/latest"),
+        }
+
+    def install(self) -> None:
+        """Download the release ZIP, check it, and start its installer.
+
+        The installer closes this widget, replaces the files and opens the
+        new widget, which then shows what changed. A small runner script
+        reopens the widget even if the installer fails part-way.
+        """
+        info = self.latest
+        if not info or not info["zip"] or self.phase in ("downloading", "installing"):
+            return
+        self.phase = "downloading"
+        threading.Thread(target=self._install, args=(info,), daemon=True).start()
+
+    def _install(self, info: dict) -> None:
+        try:
+            work = tempfile.mkdtemp(prefix="task-progress-update-")
+            zpath = os.path.join(work, "update.zip")
+            req = urllib.request.Request(info["zip"], headers={
+                "User-Agent": f"task-progress-widget/{VERSION}"})
+            sha = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=60) as r, open(zpath, "wb") as f:
+                for chunk in iter(lambda: r.read(1 << 16), b""):
+                    sha.update(chunk)
+                    f.write(chunk)
+            want = info["digest"]
+            if want.startswith("sha256:") and want[7:].lower() != sha.hexdigest():
+                raise ValueError("download does not match the release checksum")
+            out = os.path.join(work, "x")
+            with zipfile.ZipFile(zpath) as z:
+                for member in z.namelist():  # refuse paths that leave `out`
+                    target = os.path.realpath(os.path.join(out, member))
+                    if not target.startswith(os.path.realpath(out) + os.sep):
+                        raise ValueError(f"unsafe path in update: {member}")
+                z.extractall(out)
+            found = glob.glob(os.path.join(out, "**", "install.ps1"), recursive=True)
+            if not found:
+                raise ValueError("install.ps1 not in the update")
+            self.phase = "installing"
+            run_installer(found[0], work)
+        except Exception as ex:
+            log_error("update", ex)
+            self.phase = "failed"
+
+
+def run_installer(install_ps1: str, work: str) -> None:
+    """Start the installer detached and hidden, logging to the update log."""
+    launcher = os.path.join(CLAUDE_HOME, "mods", "task-progress-bar", "widget",
+                            "Open Claude Progress.vbs")
+    log = os.path.join(CLAUDE_HOME, "task-progress-widget-update.log")
+    runner = os.path.join(work, "run-update.ps1")
+    q = lambda p: "'" + p.replace("'", "''") + "'"
+    with open(runner, "w", encoding="utf-8-sig") as f:
+        f.write(f"""Start-Transcript -Path {q(log)} -Force | Out-Null
+try {{ & {q(install_ps1)} }} catch {{ Write-Host "Update failed: $_" }}
+finally {{
+    Start-Sleep -Seconds 2
+    $up = Get-CimInstance Win32_Process -Filter "Name='TaskProgressWidget.exe' OR Name='pythonw.exe'" |
+        Where-Object {{ $_.Name -eq 'TaskProgressWidget.exe' -or $_.CommandLine -like '*progress_widget*' }}
+    if (-not $up -and (Test-Path {q(launcher)})) {{ Start-Process explorer.exe ('"' + {q(launcher)} + '"') }}
+    Stop-Transcript | Out-Null
+}}
+""")
+    flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | NEW_PROCESS_GROUP
+    subprocess.Popen(["powershell.exe", "-NoProfile", "-ExecutionPolicy",
+                      "Bypass", "-WindowStyle", "Hidden", "-File", runner],
+                     creationflags=flags, close_fds=True,
+                     cwd=os.path.dirname(install_ps1))
 
 
 def round_rect(c: tk.Canvas, x1, y1, x2, y2, r, **kw):
@@ -352,6 +579,7 @@ def main() -> None:
     except tk.TclError:
         pass
 
+    had_settings = os.path.isfile(SETTINGS_FILE)
     cfg = load_settings()
     # Everything is laid out at scale 1 and multiplied by cfg["scale"], so
     # text, bars and spacing all grow and shrink together.
@@ -390,7 +618,9 @@ def main() -> None:
     canvas.pack(fill="both", expand=True)
 
     state = {"h": 0, "mode": "", "x": 0, "y": 0, "px": 0, "py": 0,
-             "hits": [], "seen": {}}
+             "hits": [], "seen": {}, "rows": [], "loaded": 0.0,
+             "update_hit": None, "offered": ""}
+    updater = Updater()
 
     def on_grip(e: "tk.Event") -> bool:
         return e.x >= width() - s(GRIP) and e.y >= state["h"] - s(GRIP)
@@ -411,6 +641,10 @@ def main() -> None:
     def press(e: "tk.Event") -> None:
         if e.x >= width() - s(34) and e.y <= s(HEADER_H):
             root.destroy()
+            return
+        box = state["update_hit"]
+        if box and box[0] <= e.x <= box[1] and e.y <= s(HEADER_H):
+            offer_update(force=True)
             return
         state["mode"] = "resize" if on_grip(e) else "move"
         state["x"], state["y"] = e.x, e.y
@@ -441,8 +675,11 @@ def main() -> None:
             save_settings(cfg)
 
     def hover(e: "tk.Event") -> None:
+        box = state["update_hit"]
         if on_grip(e):
             canvas.config(cursor="size_nw_se")
+        elif box and box[0] <= e.x <= box[1] and e.y <= s(HEADER_H):
+            canvas.config(cursor="hand2")
         else:
             canvas.config(cursor="hand2" if row_link(e) else "")
 
@@ -492,14 +729,148 @@ def main() -> None:
         except Exception as ex:
             log_error("open project page", ex)
 
+    def show_changes() -> None:
+        notes = changelog_since("0") or "No changelog in this copy."
+        note_window(f"What's new  ·  v{VERSION}", notes, [("Close", None)])
+
+    menu.add_command(label="What's new (changelog)", command=show_changes)
+    menu.add_command(label="Check for updates", command=lambda: check_now())
     menu.add_command(label=f"About: Task progress widget v{VERSION} by {AUTHOR}",
                      command=open_project)
 
     def context(e: "tk.Event") -> None:
+        latest = updater.latest
+        menu.entryconfig(menu.index("end") - 1, label=(
+            f"Update to v{latest['version']}..." if latest else "Check for updates"))
         try:
             menu.tk_popup(e.x_root, e.y_root)
         finally:
             menu.grab_release()
+
+    def check_now() -> None:
+        if updater.latest:
+            offer_update(force=True)
+            return
+
+        def work() -> None:
+            try:
+                updater.check()
+                found = "new" if updater.latest else "none"
+            except Exception:
+                found = "error"
+            root.after(0, lambda: checked(found))
+
+        def checked(found: str) -> None:
+            if found == "new":
+                offer_update(force=True)
+            elif found == "none":
+                note_window("Up to date", f"You have the latest version, v{VERSION}.",
+                            [("OK", None)])
+            else:
+                note_window("Couldn't check", "GitHub could not be reached. "
+                            "The widget will try again later by itself.",
+                            [("OK", None)])
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def note_window(title: str, body: str, buttons: list) -> None:
+        """A small card in the widget's own look, next to the widget.
+
+        `buttons` is [(label, callback or None)]; the first is the main one.
+        Any button closes the card.
+        """
+        c = colors()
+        win = tk.Toplevel(root)
+        win.title(title)
+        win.configure(bg=c["card"])
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        frame = tk.Frame(win, bg=c["card"], padx=18, pady=14)
+        frame.pack(fill="both", expand=True)
+        tk.Label(frame, text=title, bg=c["card"], fg=c["ink"],
+                 font=(SERIF[0], 13), anchor="w").pack(fill="x")
+        text = tk.Text(frame, width=58, height=4,
+                       bg=c["card"], fg=c["ink"], relief="flat", wrap="word",
+                       font=(SANS, 9), highlightthickness=0, padx=0, pady=8,
+                       spacing1=1, spacing3=3)
+        text.tag_configure("h", font=(SANS, 10, "bold"), foreground=c["coral"],
+                           spacing1=8)
+        text.tag_configure("b", font=(SANS, 9, "bold"))
+        for line in body.strip().splitlines():
+            tag = ()
+            if line.startswith("#"):
+                line, tag = line.lstrip("# ").strip(), ("h",)
+            elif line.lstrip().startswith(("- ", "* ")):
+                line = "  •  " + line.lstrip()[2:]
+            # Markdown **bold** and `code`, shown plainly.
+            for i, part in enumerate(line.replace("`", "").split("**")):
+                text.insert("end", part, tag + (("b",) if i % 2 else ()))
+            text.insert("end", "\n", tag)
+        text.configure(state="disabled")
+        text.pack(fill="both", expand=True)
+        row = tk.Frame(frame, bg=c["card"])
+        row.pack(fill="x", pady=(8, 0))
+
+        def press_btn(cb) -> None:
+            win.destroy()
+            if cb:
+                cb()
+
+        for i, (label, cb) in enumerate(reversed(buttons)):
+            main_btn = i == len(buttons) - 1
+            tk.Button(row, text=label, command=lambda cb=cb: press_btn(cb),
+                      bg=c["coral"] if main_btn else c["track"],
+                      fg="#ffffff" if main_btn else c["ink"],
+                      activebackground=c["coral_hi"], relief="flat", bd=0,
+                      padx=14, pady=5, font=(SANS, 9, "bold" if main_btn else ""),
+                      cursor="hand2").pack(side="right", padx=(8, 0))
+        win.update_idletasks()
+        if sys.platform == "win32" and c is THEMES["dark"]:
+            try:  # dark title bar to match (Windows 10 2004+ / 11)
+                import ctypes
+                hwnd = ctypes.c_void_p(int(win.wm_frame(), 16))
+                on = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, 20, ctypes.byref(on), ctypes.sizeof(on))
+            except Exception:
+                pass
+        # Fit the text box to the wrapped text, now that it has its width.
+        win.update()
+        lines = text.count("1.0", "end-1c", "displaylines") or (0,)
+        text.configure(height=min(22, max(2, lines[0])))
+        win.update_idletasks()
+        ww, wh = win.winfo_width(), win.winfo_height()
+        x = root.winfo_x() - ww - 12
+        if x < 0:
+            x = root.winfo_x() + width() + 12
+        win.geometry(f"+{max(0, x)}+{max(0, root.winfo_y())}")
+
+    def offer_update(force: bool = False) -> None:
+        """Tell the person about a new release, once per version unless asked."""
+        latest = updater.latest
+        if not latest:
+            return
+        v = latest["version"]
+        if not force and (state["offered"] == v or cfg.get("skip_version") == v):
+            return
+        state["offered"] = v
+
+        def skip() -> None:
+            cfg["skip_version"] = v
+            save_settings(cfg)
+
+        notes = "\n".join(
+            line for line in latest["notes"].splitlines()
+            if not line.startswith(("Download `", "Upgrading:", "Not affiliated"))
+        ).strip() or "See the release page for what changed."
+        buttons = [("Update now", updater.install), ("Later", None)]
+        if not latest["zip"]:
+            buttons = [("Open release page",
+                        lambda: __import__("webbrowser").open(latest["page"])),
+                       ("Later", None)]
+        buttons.append(("Skip this version", skip))
+        note_window(f"Update available: v{v}",
+                    f"You have v{VERSION}.\n\n{notes}", buttons)
 
     canvas.bind("<Button-1>", press)
     canvas.bind("<B1-Motion>", motion)
@@ -610,7 +981,11 @@ def main() -> None:
     def draw() -> int:
         """Draw everything once; returns how many rows are animating."""
         now_ms = time.time() * 1000
-        rows = load_sessions(now_ms)
+        if now_ms / 1000 - state["loaded"] >= LOAD_EVERY_S:
+            state["loaded"] = now_ms / 1000
+            state["rows"] = load_sessions(now_ms)
+        every = state["rows"]
+        rows = every[:MAX_ROWS]
         c = colors()
         w = width()
         pad = s(PAD)
@@ -627,8 +1002,8 @@ def main() -> None:
         round_rect(canvas, 1, 1, w - 2, h - 2, s(RADIUS) - 1, fill=c["card"],
                    outline="")
 
-        working = sum(1 for r in rows if r["status"] == "working")
-        waiting = sum(1 for r in rows if r["status"] == "waiting")
+        working = sum(1 for r in every if r["status"] == "working")
+        waiting = sum(1 for r in every if r["status"] == "waiting")
         canvas.create_text(pad, s(21), text="Claude", fill=c["ink"], anchor="w",
                            font=(SERIF[0], max(7, round(SERIF[1] * cfg["scale"]))))
         parts = []
@@ -637,11 +1012,35 @@ def main() -> None:
         if waiting:
             parts.append(f"{waiting} needs you")
         sub = "  ·  ".join(parts) if parts else ("idle" if not rows else "")
-        if sub:
-            canvas.create_text(pad + s(60), s(22), text=sub, fill=c["soft"],
-                               anchor="w", font=font(8))
         canvas.create_text(w - pad - s(2), s(21), text="✕", fill=c["soft"],
                            font=font(9))
+        sub_end = w - pad - s(18)  # the subtitle stops short of the ✕
+        state["update_hit"] = None
+        if updater.latest or updater.phase:
+            label = {"downloading": "Downloading...", "installing": "Installing...",
+                     "failed": "Update failed"}.get(updater.phase, "Update")
+            right_x = w - pad - s(22)
+            tid = canvas.create_text(right_x, s(21), text=label, anchor="e",
+                                     fill="#ffffff", font=font(8, "bold"))
+            x0, y0, x1, y1 = canvas.bbox(tid)
+            round_rect(canvas, x0 - s(8), y0 - s(2), x1 + s(8), y1 + s(2), s(8),
+                       fill=c["amber"] if updater.phase == "failed" else c["coral"],
+                       outline="")
+            canvas.tag_raise(tid)
+            state["update_hit"] = (x0 - s(8), x1 + s(8))
+            sub_end = x0 - s(14)
+        if sub:
+            # Shorter wordings, tried in turn, so it never runs under the badge.
+            options = [sub, sub.replace("  ·  ", " · ")]
+            if working and waiting:
+                options.append(f"{working + waiting} busy · {waiting} needs you")
+            options.append(f"{working + waiting} busy" if parts else sub)
+            tid = canvas.create_text(pad + s(60), s(22), text=sub, fill=c["soft"],
+                                     anchor="w", font=font(8))
+            for text in options:
+                canvas.itemconfigure(tid, text=text)
+                if canvas.bbox(tid)[2] <= sub_end:
+                    break
         canvas.create_line(pad, s(HEADER_H - 2), w - pad, s(HEADER_H - 2),
                            fill=c["edge"])
 
@@ -664,7 +1063,7 @@ def main() -> None:
         for n in (4, 8, 12):
             canvas.create_line(gx - s(n), gy, gx, gy - s(n), fill=c["edge"],
                                width=max(1, s(1.2)))
-        notify(rows)
+        notify(every)
         return working + waiting
 
     # Claude's computer control minimizes every window it wasn't given, this
@@ -733,8 +1132,25 @@ def main() -> None:
         except Exception as ex:
             log_error("draw", ex)
             busy = 0
+        if updater.latest and not updater.phase:
+            offer_update()
         root.after(50 if busy or state["mode"] else 500, refresh)
 
+    # First run of a new version: show what changed since the last one.
+    last = cfg.get("last_version")
+    if last != VERSION:
+        if had_settings and version_tuple(last or "0.2.2") < version_tuple(VERSION):
+            notes = changelog_since(last or "0.2.2")
+            if notes:
+                root.after(800, lambda: note_window(
+                    f"Updated to v{VERSION}", notes + "\n\nIf this update changed "
+                    "the Claude mod, fully quit and reopen Claude to finish.",
+                    [("Got it", None)]))
+        cfg["last_version"] = VERSION
+        save_settings(cfg)
+
+    titles.start()
+    updater.start()
     state["seen"] = None  # first draw only records, never beeps
     refresh()
     root.mainloop()
